@@ -20,3 +20,4 @@ done-hub
 _output
 .DS_Store
 .ace-tool/
+.mcp.json
