@@ -36,7 +36,8 @@ jobs:
           set -euo pipefail
           git fetch --no-tags origin \
             "+refs/heads/main:refs/remotes/origin/main" \
-            "+refs/heads/dev:refs/remotes/origin/dev"
+            "+refs/heads/dev:refs/remotes/origin/dev" \
+            "+refs/sync-upstream/*:refs/sync-upstream/*"
           git remote add upstream "https://github.com/${UPSTREAM_REPOSITORY}.git"
           git fetch --no-tags upstream "${UPSTREAM_BRANCH}"
 
@@ -48,42 +49,79 @@ jobs:
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
 
+          upstream_tip="$(git rev-parse "upstream/${UPSTREAM_BRANCH}")"
           failed_branches=()
 
           for target_branch in main dev; do
             echo "::group::Sync ${target_branch}"
             git switch --force-create "${target_branch}" "origin/${target_branch}"
 
-            # `git cherry` compares patch IDs, so commits already cherry-picked
-            # under a different SHA are not selected again.
-            mapfile -t commits < <(
-              git cherry "origin/${target_branch}" "upstream/${UPSTREAM_BRANCH}" |
-                awk '$1 == "+" { print $2 }'
-            )
-
-            if (( ${#commits[@]} == 0 )); then
-              echo "${target_branch} is already up to date."
-              echo "::endgroup::"
-              continue
+            # refs/sync-upstream/<branch> on origin records the upstream commit
+            # this branch was last fully synced to. Only commits after it are
+            # considered, so commits that were applied by hand with a different
+            # patch (e.g. after resolving a conflict) are not picked again.
+            state_ref="refs/sync-upstream/${target_branch}"
+            limit=()
+            if last_synced="$(git rev-parse -q --verify "${state_ref}^{commit}")"; then
+              if git merge-base --is-ancestor "${last_synced}" "${upstream_tip}"; then
+                limit=("${last_synced}")
+              else
+                echo "::warning::${state_ref} (${last_synced}) is not in upstream history; scanning all upstream commits."
+              fi
             fi
 
-            echo "Cherry-picking ${#commits[@]} upstream commit(s) into ${target_branch}:"
-            printf '  %s\n' "${commits[@]}"
+            # Upstream commits already picked with -x, named in a
+            # "(cherry picked from commit <sha>)" line on this branch.
+            picked_file="$(mktemp)"
+            git log "origin/${target_branch}" --format=%B |
+              sed -n 's/^(cherry picked from commit \([0-9a-f]\{40\}\))$/\1/p' |
+              sort -u > "${picked_file}"
+
+            # `git cherry` compares patch IDs, so commits already cherry-picked
+            # under a different SHA are not selected again either.
+            mapfile -t commits < <(
+              git cherry "origin/${target_branch}" "${upstream_tip}" "${limit[@]}" |
+                awk '$1 == "+" { print $2 }' |
+                grep -vxF -f "${picked_file}" || true
+            )
+            rm -f "${picked_file}"
 
             branch_ok=true
-            for commit in "${commits[@]}"; do
-              if ! git cherry-pick "${commit}"; then
+            if (( ${#commits[@]} == 0 )); then
+              echo "${target_branch} is already up to date."
+            else
+              echo "Cherry-picking ${#commits[@]} upstream commit(s) into ${target_branch}:"
+              printf '  %s\n' "${commits[@]}"
+
+              for commit in "${commits[@]}"; do
+                if git cherry-pick -x "${commit}"; then
+                  continue
+                fi
+                # A pick that changes nothing means the change is already on
+                # the branch: skip it rather than failing the whole sync.
+                if [[ -z "$(git status --porcelain --untracked-files=no)" ]]; then
+                  echo "${commit} is already on ${target_branch}; skipping."
+                  git cherry-pick --skip
+                  continue
+                fi
                 git status --short
                 git cherry-pick --abort
-                echo "::error::Cherry-pick ${commit} into ${target_branch} failed. Resolve the conflict manually, then run the workflow again."
+                echo "::error::Cherry-pick ${commit} into ${target_branch} failed. Resolve it with 'git cherry-pick -x ${commit}' on ${target_branch}, push, then run the workflow again."
                 branch_ok=false
                 break
-              fi
-            done
+              done
 
-            if [[ "${branch_ok}" == true ]]; then
-              if ! git push origin "HEAD:${target_branch}"; then
-                echo "::error::Push to ${target_branch} failed."
+              if [[ "${branch_ok}" == true ]]; then
+                if ! git push origin "HEAD:${target_branch}"; then
+                  echo "::error::Push to ${target_branch} failed."
+                  branch_ok=false
+                fi
+              fi
+            fi
+
+            if [[ "${branch_ok}" == true && "${limit[*]-}" != "${upstream_tip}" ]]; then
+              if ! git push origin "+${upstream_tip}:${state_ref}"; then
+                echo "::error::Recording sync state in ${state_ref} failed."
                 branch_ok=false
               fi
             fi
