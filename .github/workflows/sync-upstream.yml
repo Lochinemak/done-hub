@@ -60,10 +60,23 @@ jobs:
             # this branch was last fully synced to. Only commits after it are
             # considered, so commits that were applied by hand with a different
             # patch (e.g. after resolving a conflict) are not picked again.
+            #
+            # The ref points at a standalone commit whose "state" file names
+            # the upstream commit. Pointing the ref at the upstream commit
+            # itself is rejected by GitHub on this fork ("missing necessary
+            # objects"). A ref that points straight at an upstream commit is
+            # still read, as the older format.
             state_ref="refs/sync-upstream/${target_branch}"
             limit=()
-            if last_synced="$(git rev-parse -q --verify "${state_ref}^{commit}")"; then
-              if git merge-base --is-ancestor "${last_synced}" "${upstream_tip}"; then
+            last_synced=""
+            if git cat-file -e "${state_ref}:state" 2>/dev/null; then
+              last_synced="$(git show "${state_ref}:state" | awk '$1 == "upstream" { print $2 }')"
+            elif git rev-parse -q --verify "${state_ref}^{commit}" >/dev/null; then
+              last_synced="$(git rev-parse "${state_ref}^{commit}")"
+            fi
+            if [[ -n "${last_synced}" ]]; then
+              if git rev-parse -q --verify "${last_synced}^{commit}" >/dev/null &&
+                git merge-base --is-ancestor "${last_synced}" "${upstream_tip}"; then
                 limit=("${last_synced}")
               else
                 echo "::warning::${state_ref} (${last_synced}) is not in upstream history; scanning all upstream commits."
@@ -119,8 +132,19 @@ jobs:
               fi
             fi
 
-            if [[ "${branch_ok}" == true && "${limit[*]-}" != "${upstream_tip}" ]]; then
-              if ! git push origin "+${upstream_tip}:${state_ref}"; then
+            # Rewrite the state when it moved, or when it is still in the older
+            # format. The timestamp keeps every state object new, so the push
+            # always carries all the objects it needs.
+            if [[ "${branch_ok}" == true ]] &&
+              { [[ "${last_synced}" != "${upstream_tip}" ]] || ! git cat-file -e "${state_ref}:state" 2>/dev/null; }; then
+              state_blob="$(
+                printf 'branch %s\nupstream %s\nsynced %s\n' \
+                  "${target_branch}" "${upstream_tip}" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" |
+                  git hash-object -w --stdin
+              )"
+              state_tree="$(printf '100644 blob %s\tstate\n' "${state_blob}" | git mktree)"
+              state_commit="$(git commit-tree "${state_tree}" -m "Upstream sync state for ${target_branch}: ${upstream_tip}")"
+              if ! git push origin "+${state_commit}:${state_ref}"; then
                 echo "::error::Recording sync state in ${state_ref} failed."
                 branch_ok=false
               fi
